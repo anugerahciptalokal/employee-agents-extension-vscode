@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeReconnectDelayMs,
+  hasExtensionUpdateIndicator,
   isTransientHttpStatus
 } from '../src/client';
 
@@ -26,5 +27,12 @@ describe('extension reconnect helpers', () => {
     expect(computeReconnectDelayMs(3)).toBe(15000);
     expect(computeReconnectDelayMs(10)).toBe(15000);
     expect(computeReconnectDelayMs(-1)).toBe(2000);
+  });
+
+  it('keeps update indicator active when an update is available or reload is pending', () => {
+    expect(hasExtensionUpdateIndicator({ availableVersion: null, installedNeedsReload: false })).toBe(false);
+    expect(hasExtensionUpdateIndicator({ availableVersion: '0.1.26', installedNeedsReload: false })).toBe(true);
+    expect(hasExtensionUpdateIndicator({ availableVersion: null, installedNeedsReload: true })).toBe(true);
+    expect(hasExtensionUpdateIndicator({ availableVersion: '  ', installedNeedsReload: false })).toBe(false);
   });
 });

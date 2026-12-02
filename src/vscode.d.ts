@@ -46,8 +46,14 @@ declare module 'vscode' {
     onDidReceiveMessage(listener: (message: unknown) => void): Disposable;
   }
 
+  export interface ViewBadge {
+    readonly tooltip: string;
+    readonly value: number;
+  }
+
   export interface WebviewView {
     readonly webview: Webview;
+    badge?: ViewBadge;
     show(preserveFocus?: boolean): void;
     onDidDispose(listener: () => void): Disposable;
   }

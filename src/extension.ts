@@ -25,8 +25,14 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand('employeeAgents.openChat', async () => {
       await vscode.commands.executeCommand('employeeAgents.chatView.focus');
+    }),
+    vscode.commands.registerCommand('employeeAgents.openChatUpdate', async () => {
+      await vscode.commands.executeCommand('employeeAgents.chatView.focus');
     })
   );
+
+  void vscode.commands.executeCommand('setContext', 'employeeAgents.hasUpdate', false);
+  sidebarProvider.startUpdateWatcher();
 
   context.subscriptions.push(
     vscode.commands.registerCommand('employeeAgents.sendSelection', async () => {

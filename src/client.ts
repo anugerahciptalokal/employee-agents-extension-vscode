@@ -391,6 +391,16 @@ export function shouldTriggerAutoInstallUpdate(input: {
   );
 }
 
+export function hasExtensionUpdateIndicator(status: {
+  availableVersion?: string | null;
+  installedNeedsReload?: boolean;
+}): boolean {
+  return Boolean(
+    status.installedNeedsReload ||
+      (typeof status.availableVersion === 'string' && status.availableVersion.trim().length > 0)
+  );
+}
+
 export function isImageAttachmentFile(file: {
   mimeType?: string;
   fileName?: string;

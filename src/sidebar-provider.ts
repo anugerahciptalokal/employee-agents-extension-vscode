@@ -20,6 +20,7 @@ import {
   fetchExtensionUpdateMeta,
   fetchWorkspaceSnapshot,
   formatCodeContextMessage,
+  hasExtensionUpdateIndicator,
   isTransientHttpStatus,
   normalizeServerUrl,
   pairWithServer,
@@ -147,6 +148,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
   private ideWsReconnectAttempts = 0;
   private liveSyncGeneration = 0;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private updatePollTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
   constructor(private readonly context: vscode.ExtensionContext) {
@@ -180,6 +182,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     });
 
     await this.restoreSession();
+    this.syncUpdateIndicators();
     this.pushState();
   }
 
@@ -222,9 +225,41 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     this.pushState();
   }
 
+  public startUpdateWatcher(): void {
+    if (this.disposed) return;
+    if (this.updatePollTimer) {
+      clearInterval(this.updatePollTimer);
+      this.updatePollTimer = null;
+    }
+    void this.checkForUpdates(true);
+    this.updatePollTimer = setInterval(() => {
+      if (this.disposed) return;
+      void this.checkForUpdates(true);
+    }, 15 * 60_000);
+  }
+
+  private syncUpdateIndicators(): void {
+    const hasUpdate = hasExtensionUpdateIndicator(this.updateStatus);
+    void vscode.commands.executeCommand('setContext', 'employeeAgents.hasUpdate', hasUpdate);
+    if (this.view) {
+      this.view.badge = hasUpdate
+        ? {
+            value: 1,
+            tooltip: this.updateStatus.installedNeedsReload
+              ? 'Employee Agents updated — reload window to apply'
+              : `Employee Agents update available: v${this.updateStatus.availableVersion}`
+          }
+        : undefined;
+    }
+  }
+
   public dispose(): void {
     this.disposed = true;
     this.stopBrowserAuthPolling();
+    if (this.updatePollTimer) {
+      clearInterval(this.updatePollTimer);
+      this.updatePollTimer = null;
+    }
     if (this.unsubscribeProcesses) {
       this.unsubscribeProcesses();
       this.unsubscribeProcesses = null;
@@ -275,6 +310,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       if (!silent) this.updateStatus.message = 'Could not check for updates.';
     } finally {
       this.updateStatus.checking = false;
+      this.syncUpdateIndicators();
       this.pushState();
     }
     if (shouldAutoInstall) {
@@ -315,6 +351,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
         err instanceof Error ? err.message : 'Auto-update failed. Try downloading manually.';
     } finally {
       this.updateStatus.installing = false;
+      this.syncUpdateIndicators();
       this.pushState();
     }
   }
@@ -1038,6 +1075,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
             }
           }, HEARTBEAT_INTERVAL_MS);
           void this.syncWorkspace();
+          void this.checkForUpdates(true);
         });
 
         ws.on('message', (raw) => {
@@ -2306,8 +2344,9 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
         <button id="openWebBtn" class="icon-btn" title="Open Web Workspace">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
         </button>
-        <button id="settingsBtn" class="icon-btn" title="Settings">
+        <button id="settingsBtn" class="icon-btn" title="Settings" style="position:relative;">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span id="settingsUpdateDot" style="display:none; position:absolute; top:2px; right:2px; width:7px; height:7px; border-radius:999px; background:#EF4444; box-shadow:0 0 0 1.5px var(--vscode-sideBar-background);"></span>
         </button>
         <div id="settingsPopover" class="settings-popover">
           <div id="settingsMenuView" style="display:flex; flex-direction:column; gap:2px;">
@@ -2945,6 +2984,11 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
         browserLoginHint.style.display = pending ? 'block' : 'none';
       }
       const upd = state.updateStatus || {};
+      const settingsUpdateDot = document.getElementById('settingsUpdateDot');
+      if (settingsUpdateDot) {
+        const hasUpd = Boolean(upd.availableVersion || upd.installedNeedsReload);
+        settingsUpdateDot.style.display = hasUpd ? 'block' : 'none';
+      }
       if (settingsUpdateMsg) {
         if (upd.message) {
           settingsUpdateMsg.textContent = upd.message;

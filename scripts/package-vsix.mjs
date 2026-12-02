@@ -101,6 +101,8 @@ const distJsPath = path.join(extensionRoot, 'dist', 'extension.js');
 const iconSvgPath = path.join(extensionRoot, 'media', 'icon.svg');
 const iconDarkSvgPath = path.join(extensionRoot, 'media', 'icon-dark.svg');
 const iconLightSvgPath = path.join(extensionRoot, 'media', 'icon-light.svg');
+const iconDarkDotSvgPath = path.join(extensionRoot, 'media', 'icon-dark-dot.svg');
+const iconLightDotSvgPath = path.join(extensionRoot, 'media', 'icon-light-dot.svg');
 const iconPngPath = path.join(extensionRoot, 'media', 'icon.png');
 const readmePath = path.join(extensionRoot, 'README.md');
 const licensePath = path.join(extensionRoot, 'LICENSE');
@@ -166,6 +168,8 @@ const zipEntries = [
   { name: 'extension/media/icon.svg', data: fs.readFileSync(iconSvgPath) },
   { name: 'extension/media/icon-dark.svg', data: fs.readFileSync(iconDarkSvgPath) },
   { name: 'extension/media/icon-light.svg', data: fs.readFileSync(iconLightSvgPath) },
+  { name: 'extension/media/icon-dark-dot.svg', data: fs.readFileSync(iconDarkDotSvgPath) },
+  { name: 'extension/media/icon-light-dot.svg', data: fs.readFileSync(iconLightDotSvgPath) },
   { name: 'extension/media/icon.png', data: fs.readFileSync(iconPngPath) },
   { name: 'extension/README.md', data: fs.readFileSync(readmePath) },
   { name: 'extension/LICENSE.txt', data: fs.readFileSync(licensePath) }

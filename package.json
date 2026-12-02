@@ -2,7 +2,7 @@
   "name": "employee-agents-ide",
   "displayName": "Employee Agents",
   "description": "Collaborate with your Employee Agents AI teammates directly inside Visual Studio Code and Antigravity IDE.",
-  "version": "0.1.25",
+  "version": "0.1.26",
   "publisher": "employee-agents",
   "icon": "media/icon.png",
   "homepage": "https://employee-agents.com/docs/ide",
@@ -61,6 +61,14 @@
         }
       },
       {
+        "command": "employeeAgents.openChatUpdate",
+        "title": "Open Employee Agents (Update Available)",
+        "icon": {
+          "light": "media/icon-light-dot.svg",
+          "dark": "media/icon-dark-dot.svg"
+        }
+      },
+      {
         "command": "employeeAgents.sendSelection",
         "title": "Employee Agents: Send Selection to Chat"
       },
@@ -81,6 +89,12 @@
       "editor/title": [
         {
           "command": "employeeAgents.openChat",
+          "when": "!employeeAgents.hasUpdate",
+          "group": "navigation"
+        },
+        {
+          "command": "employeeAgents.openChatUpdate",
+          "when": "employeeAgents.hasUpdate",
           "group": "navigation"
         }
       ],
