@@ -1,0 +1,136 @@
+{
+  "name": "employee-agents-ide",
+  "displayName": "Employee Agents",
+  "description": "Collaborate with your Employee Agents AI teammates directly inside Visual Studio Code and Antigravity IDE.",
+  "version": "0.1.25",
+  "publisher": "employee-agents",
+  "icon": "media/icon.png",
+  "homepage": "https://employee-agents.com/docs/ide",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Chat",
+    "Other"
+  ],
+  "keywords": [
+    "ai",
+    "agents",
+    "chat",
+    "antigravity",
+    "vscode",
+    "employee-agents"
+  ],
+  "activationEvents": [
+    "onView:employeeAgents.chatView",
+    "onView:employeeAgents.launcherView"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "employeeAgentsSidebar",
+          "title": "Employee Agents",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "employeeAgentsSidebar": [
+        {
+          "type": "webview",
+          "id": "employeeAgents.chatView",
+          "name": "Squad Chat"
+        },
+        {
+          "type": "webview",
+          "id": "employeeAgents.launcherView",
+          "name": "Quick Actions"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "employeeAgents.openChat",
+        "title": "Open Employee Agents",
+        "icon": {
+          "light": "media/icon-light.svg",
+          "dark": "media/icon-dark.svg"
+        }
+      },
+      {
+        "command": "employeeAgents.sendSelection",
+        "title": "Employee Agents: Send Selection to Chat"
+      },
+      {
+        "command": "employeeAgents.sendActiveFile",
+        "title": "Employee Agents: Send Active File to Chat"
+      },
+      {
+        "command": "employeeAgents.openWeb",
+        "title": "Employee Agents: Open Web Workspace"
+      },
+      {
+        "command": "employeeAgents.signOut",
+        "title": "Employee Agents: Disconnect Device"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "employeeAgents.openChat",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "employeeAgents.sendSelection",
+          "when": "editorHasSelection",
+          "group": "navigation"
+        },
+        {
+          "command": "employeeAgents.sendActiveFile",
+          "when": "editorTextFocus",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Employee Agents",
+      "properties": {
+        "employeeAgents.serverUrl": {
+          "type": "string",
+          "default": "https://employee-agents.com",
+          "description": "Employee Agents Cloud server URL."
+        },
+        "employeeAgents.autoUpdate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically download and install new Employee Agents IDE extension updates when available."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "package:vsix": "node scripts/build.mjs && node scripts/package-vsix.mjs"
+  },
+  "galleryBanner": {
+    "color": "#0b141a",
+    "theme": "dark"
+  },
+  "dependencies": {
+    "ws": "^8.22.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.19",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
+  }
+}
