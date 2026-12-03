@@ -17,4 +17,4 @@ await esbuild.build({
   sourcemap: true
 });
 
-console.log('[employee-agents-ide] Built dist/extension.js');
+console.log('[employee-agents-extension] Built dist/extension.js');

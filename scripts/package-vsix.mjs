@@ -180,14 +180,14 @@ const zipBuf = createZipBuffer(zipEntries);
 const distDir = path.join(extensionRoot, 'dist');
 fs.mkdirSync(distDir, { recursive: true });
 
-const extOut = path.join(distDir, 'employee-agents-ide.vsix');
+const extOut = path.join(distDir, 'employee-agents-extension.vsix');
 fs.writeFileSync(extOut, zipBuf);
 
 const metaPayload =
   JSON.stringify(
     {
       version: pkg.version,
-      vsixUrl: '/downloads/employee-agents-ide.vsix',
+      vsixUrl: '/downloads/employee-agents-extension.vsix',
       releasedAt: new Date().toISOString()
     },
     null,
@@ -201,10 +201,10 @@ const extraOutDir = (process.env.VSIX_EXTRA_OUT_DIR || '').trim();
 if (extraOutDir) {
   const resolvedExtra = path.resolve(extraOutDir);
   fs.mkdirSync(resolvedExtra, { recursive: true });
-  fs.writeFileSync(path.join(resolvedExtra, 'employee-agents-ide.vsix'), zipBuf);
+  fs.writeFileSync(path.join(resolvedExtra, 'employee-agents-extension.vsix'), zipBuf);
   fs.writeFileSync(path.join(resolvedExtra, 'ide-extension-meta.json'), metaPayload);
 }
 
 console.log(
-  `[employee-agents-ide] Packaged VSIX (${(zipBuf.length / 1024).toFixed(1)} KB, v${pkg.version}) -> ${path.relative(extensionRoot, extOut)}`
+  `[employee-agents-extension] Packaged VSIX (${(zipBuf.length / 1024).toFixed(1)} KB, v${pkg.version}) -> ${path.relative(extensionRoot, extOut)}`
 );

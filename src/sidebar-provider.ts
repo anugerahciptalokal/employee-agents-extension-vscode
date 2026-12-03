@@ -303,7 +303,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
         });
       } else {
         this.updateStatus.availableVersion = null;
-        this.updateStatus.vsixUrl = meta?.vsixUrl || `${serverUrl.replace(/\/+$/, '')}/downloads/employee-agents-ide.vsix`;
+        this.updateStatus.vsixUrl = meta?.vsixUrl || `${serverUrl.replace(/\/+$/, '')}/downloads/employee-agents-extension.vsix`;
         this.updateStatus.message = silent ? null : `Up to date (v${currentVersion})`;
       }
     } catch {
@@ -322,7 +322,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     if (this.updateStatus.installing) return;
     const serverUrl = this.session?.serverUrl || this.getConfiguredServerUrl();
     const vsixUrl =
-      this.updateStatus.vsixUrl || `${serverUrl.replace(/\/+$/, '')}/downloads/employee-agents-ide.vsix`;
+      this.updateStatus.vsixUrl || `${serverUrl.replace(/\/+$/, '')}/downloads/employee-agents-extension.vsix`;
     this.updateStatus.installing = true;
     this.updateStatus.message = 'Downloading latest .vsix...';
     this.pushState();
@@ -332,7 +332,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
         throw new Error(`Download failed (HTTP ${res.status}).`);
       }
       const buf = Buffer.from(await res.arrayBuffer());
-      const tmpVsix = path.join(os.tmpdir(), `employee-agents-ide-${Date.now()}.vsix`);
+      const tmpVsix = path.join(os.tmpdir(), `employee-agents-extension-${Date.now()}.vsix`);
       fs.writeFileSync(tmpVsix, buf);
       this.updateStatus.message = 'Installing extension...';
       this.pushState();

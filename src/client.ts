@@ -671,7 +671,7 @@ export async function fetchExtensionUpdateMeta(
     if (!res.ok) return null;
     const data = (await res.json()) as { version?: string; vsixUrl?: string };
     if (!data?.version) return null;
-    const rawUrl = data.vsixUrl || '/downloads/employee-agents-ide.vsix';
+    const rawUrl = data.vsixUrl || '/downloads/employee-agents-extension.vsix';
     return {
       version: String(data.version).trim(),
       vsixUrl: rawUrl.startsWith('http') ? rawUrl : `${cleanUrl}${rawUrl}`

@@ -37,10 +37,10 @@ npm test
 npm run package:vsix
 ```
 
-The packaged extension will be created at `dist/employee-agents-ide.vsix`. You can install it locally via:
+The packaged extension will be created at `dist/employee-agents-extension.vsix`. You can install it locally via:
 
 ```bash
-code --install-extension dist/employee-agents-ide.vsix
+code --install-extension dist/employee-agents-extension.vsix
 ```
 
 ## License
