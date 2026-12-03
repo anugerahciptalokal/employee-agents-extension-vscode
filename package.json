@@ -1,6 +1,6 @@
 {
   "name": "employee-agents-extension",
-  "displayName": "Employee Agents",
+  "displayName": "Employee Agents AI",
   "description": "Collaborate with your Employee Agents AI teammates directly inside Visual Studio Code and Antigravity IDE.",
   "version": "0.1.26",
   "publisher": "employee-agents-extension",
