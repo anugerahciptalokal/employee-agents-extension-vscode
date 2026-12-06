@@ -264,7 +264,7 @@ export async function fetchConversationMessages(
   conversationId: string,
   limit = 50,
   fetchImpl: typeof fetch = fetch
-): Promise<IdeMessage[]> {
+): Promise<IdeMessage[] | null> {
   const cleanUrl = normalizeServerUrl(session.serverUrl);
   const res = await fetchImpl(
     `${cleanUrl}/api/conversations/${encodeURIComponent(conversationId)}/messages?limit=${limit}`,
@@ -273,7 +273,7 @@ export async function fetchConversationMessages(
     }
   );
   if (!res.ok) {
-    return [];
+    return null;
   }
   const payload = (await res.json()) as { messages?: Array<Record<string, unknown>> };
   const rawList = Array.isArray(payload?.messages) ? payload.messages : [];

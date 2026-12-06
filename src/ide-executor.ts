@@ -1,11 +1,28 @@
-import { spawn, type ChildProcess } from 'child_process';
+import { execFileSync, spawn, type ChildProcess } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'out', '.next', '.data']);
-const MAX_READ_BYTES = 128 * 1024;
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'out',
+  'build',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  '.turbo',
+  '.cache',
+  '.data',
+  '.idea',
+  'vendor',
+  'coverage',
+  'storage'
+]);
+const MAX_READ_BYTES = 48 * 1024;
 const MAX_SEARCH_MATCHES = 40;
 const DEV_SERVER_PATTERN =
   /\b(dev|serve|server|start|watch|preview|http\.server|uvicorn|gunicorn|flask|nodemon|vite|next|nuxt|astro|svelte|expo|runserver|ngrok|cloudflared)\b|php\s+-S|&\s*$|\bnohup\b/i;
@@ -315,23 +332,38 @@ function resolveSafeWorkspacePath(rootPath: string, relativePath: string): strin
   return candidate;
 }
 
-function walkFiles(rootPath: string, dirPath: string, out: string[], limit: number): void {
-  if (out.length >= limit) return;
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (out.length >= limit) return;
-    if (IGNORED_DIRS.has(entry.name)) continue;
-    const full = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      walkFiles(rootPath, full, out, limit);
-    } else if (entry.isFile()) {
-      out.push(path.relative(rootPath, full));
+function walkFiles(rootPath: string, startDir: string, out: string[], limit: number): void {
+  const queue: string[] = [startDir];
+  const deferredDotDirs: string[] = [];
+
+  while ((queue.length > 0 || deferredDotDirs.length > 0) && out.length < limit) {
+    const dirPath = queue.length > 0 ? queue.shift()! : deferredDotDirs.shift()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      continue;
     }
+
+    const regularDirs: string[] = [];
+    const dotDirs: string[] = [];
+    for (const entry of entries) {
+      if (out.length >= limit) break;
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith('.')) {
+          dotDirs.push(full);
+        } else {
+          regularDirs.push(full);
+        }
+      } else if (entry.isFile()) {
+        out.push(path.relative(rootPath, full));
+      }
+    }
+
+    for (const d of regularDirs) queue.push(d);
+    for (const d of dotDirs) deferredDotDirs.push(d);
   }
 }
 
@@ -360,6 +392,37 @@ export async function executeIdeTool(
       if (!rel) throw new Error('path is required.');
       const target = resolveSafeWorkspacePath(rootPath, rel);
       const stat = fs.statSync(target);
+      const startLineArg =
+        typeof args.startLine === 'number' && Number.isFinite(args.startLine)
+          ? Math.max(1, Math.floor(args.startLine))
+          : undefined;
+      const endLineArg =
+        typeof args.endLine === 'number' && Number.isFinite(args.endLine)
+          ? Math.max(1, Math.floor(args.endLine))
+          : undefined;
+
+      if (startLineArg !== undefined || endLineArg !== undefined) {
+        const raw = fs.readFileSync(target, 'utf8');
+        const allLines = raw.split(/\r?\n/);
+        const totalLines = allLines.length;
+        const from = Math.min(totalLines, startLineArg ?? 1);
+        const to = Math.min(totalLines, Math.max(from, endLineArg ?? Math.min(totalLines, from + 299)));
+        let sliced = allLines.slice(from - 1, to).join('\n');
+        let truncated = to < totalLines;
+        if (Buffer.byteLength(sliced, 'utf8') > MAX_READ_BYTES) {
+          sliced = Buffer.from(sliced, 'utf8').subarray(0, MAX_READ_BYTES).toString('utf8');
+          truncated = true;
+        }
+        return {
+          path: rel,
+          content: sliced,
+          totalLines,
+          startLine: from,
+          endLine: to,
+          truncated
+        };
+      }
+
       if (stat.size > MAX_READ_BYTES) {
         const fd = fs.openSync(target, 'r');
         const buf = Buffer.alloc(MAX_READ_BYTES);
@@ -368,16 +431,24 @@ export async function executeIdeTool(
         } finally {
           fs.closeSync(fd);
         }
-        return { path: rel, content: buf.toString('utf8'), truncated: true };
+        const content = buf.toString('utf8');
+        return {
+          path: rel,
+          content,
+          truncated: true,
+          hint: 'File exceeded 48KB; pass startLine and endLine to read specific sections.'
+        };
       }
-      return { path: rel, content: fs.readFileSync(target, 'utf8'), truncated: false };
+      const content = fs.readFileSync(target, 'utf8');
+      const totalLines = content.split(/\r?\n/).length;
+      return { path: rel, content, totalLines, truncated: false };
     }
 
     case 'ide_search_code': {
       const query = typeof args.query === 'string' ? args.query.trim() : '';
       if (!query) throw new Error('query is required.');
       const files: string[] = [];
-      walkFiles(rootPath, rootPath, files, 400);
+      walkFiles(rootPath, rootPath, files, 3000);
       const matches: Array<{ path: string; line: number; text: string }> = [];
       const needle = query.toLowerCase();
 
@@ -431,6 +502,112 @@ export async function executeIdeTool(
       if (!command) throw new Error('command is required.');
       const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 30_000;
       return processManager.runCommand(rootPath, command, { timeoutMs });
+    }
+
+    case 'ide_find_instruction_file': {
+      const rawName = typeof args.name === 'string' ? args.name.trim() : '';
+      const baseName = rawName || 'AGENTS.md';
+      const normalizedTarget = baseName.toLowerCase().endsWith('.md')
+        ? baseName
+        : `${baseName}.md`;
+      const targetLower = normalizedTarget.toLowerCase();
+
+      // 1. Direct path check (supports relative paths like "docs/rules.md" or "AGENTS.md")
+      const directCandidate = resolveSafeWorkspacePath(rootPath, normalizedTarget);
+      let matchedRel: string | null = null;
+      if (fs.existsSync(directCandidate) && fs.statSync(directCandidate).isFile()) {
+        matchedRel = path.relative(rootPath, directCandidate);
+      }
+
+      // 2. Case-insensitive search in workspace root first, then subdirectories
+      if (!matchedRel) {
+        try {
+          const rootEntries = fs.readdirSync(rootPath, { withFileTypes: true });
+          const rootHit = rootEntries.find(
+            (e) => e.isFile() && e.name.toLowerCase() === targetLower
+          );
+          if (rootHit) {
+            matchedRel = rootHit.name;
+          }
+        } catch {
+          // Ignore root read errors
+        }
+      }
+
+      if (!matchedRel) {
+        const files: string[] = [];
+        walkFiles(rootPath, rootPath, files, 400);
+        const subHit = files.find(
+          (rel) =>
+            rel.toLowerCase() === targetLower || path.basename(rel).toLowerCase() === targetLower
+        );
+        if (subHit) {
+          matchedRel = subHit;
+        }
+      }
+
+      if (!matchedRel) {
+        return { found: false, searched: normalizedTarget };
+      }
+
+      const targetFull = resolveSafeWorkspacePath(rootPath, matchedRel);
+      const stat = fs.statSync(targetFull);
+      if (stat.size > MAX_READ_BYTES) {
+        const fd = fs.openSync(targetFull, 'r');
+        const buf = Buffer.alloc(MAX_READ_BYTES);
+        try {
+          fs.readSync(fd, buf, 0, MAX_READ_BYTES, 0);
+        } finally {
+          fs.closeSync(fd);
+        }
+        return {
+          found: true,
+          path: matchedRel,
+          content: buf.toString('utf8'),
+          truncated: true
+        };
+      }
+      return {
+        found: true,
+        path: matchedRel,
+        content: fs.readFileSync(targetFull, 'utf8'),
+        truncated: false
+      };
+    }
+
+    case 'ide_capture_screenshot': {
+      const fileName = `ide-screenshot-${Date.now()}.png`;
+      const tmpPath = path.join(os.tmpdir(), fileName);
+      try {
+        if (process.platform === 'darwin') {
+          execFileSync('screencapture', ['-x', '-t', 'png', tmpPath], { timeout: 15_000 });
+        } else if (process.platform === 'win32') {
+          const psScript = `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); $bmp.Save('${tmpPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose();`;
+          execFileSync('powershell', ['-NoProfile', '-Command', psScript], { timeout: 15_000 });
+        } else {
+          try {
+            execFileSync('scrot', [tmpPath], { timeout: 15_000 });
+          } catch {
+            execFileSync('import', ['-window', 'root', tmpPath], { timeout: 15_000 });
+          }
+        }
+        if (!fs.existsSync(tmpPath)) {
+          throw new Error('Screenshot capture completed without creating an output file.');
+        }
+        const buf = fs.readFileSync(tmpPath);
+        return {
+          mimeType: 'image/png',
+          fileName,
+          size: buf.length,
+          dataBase64: buf.toString('base64')
+        };
+      } finally {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore temp cleanup failure
+        }
+      }
     }
 
     default:

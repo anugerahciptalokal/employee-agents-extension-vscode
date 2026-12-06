@@ -108,6 +108,7 @@ declare module 'vscode' {
 
   export namespace workspace {
     export const workspaceFolders: readonly WorkspaceFolder[] | undefined;
+    export function onDidChangeWorkspaceFolders(listener: () => void): Disposable;
     export function getConfiguration(section?: string): WorkspaceConfiguration;
     export function asRelativePath(pathOrUri: string | Uri, includeWorkspaceFolder?: boolean): string;
   }

@@ -119,6 +119,13 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
   private imageDataUrlCache = new Map<string, string>();
   private approvalMode: IdeApprovalMode = 'ask';
   private pendingApprovals: PendingApprovalItem[] = [];
+  private pendingQuestion: {
+    questionId?: string;
+    conversationId: string;
+    question: string;
+    options: Array<{ label: string; description?: string }>;
+    allowCustom?: boolean;
+  } | null = null;
   private runningProcesses: RunningIdeProcessInfo[] = defaultIdeProcessManager.listRunning();
   private unsubscribeProcesses: (() => void) | null = null;
   private browserAuthPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -156,6 +163,31 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       this.runningProcesses = list;
       this.pushState();
     });
+    if (typeof vscode.workspace.onDidChangeWorkspaceFolders === 'function') {
+      const folderSub = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        this.sendIdeRegisterUpdate();
+        this.pushState();
+      });
+      this.context.subscriptions.push(folderSub);
+    }
+  }
+
+  private sendIdeRegisterUpdate(): void {
+    if (!this.ideWs || this.ideWs.readyState !== WebSocket.OPEN) return;
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    try {
+      this.ideWs.send(
+        JSON.stringify({
+          type: 'ide:register',
+          ideName: vscode.env.appName || 'IDE',
+          projectName: folder?.name || 'workspace',
+          rootPath: folder?.uri.fsPath || '',
+          approvalMode: this.approvalMode
+        })
+      );
+    } catch {
+      // Ignore transient socket send failures
+    }
   }
 
   public getConfiguredServerUrl(): string {
@@ -873,6 +905,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
         const trimmed = (msg.text || '').trim();
         const uploadedImages = [...this.pendingImages];
         if (!trimmed && !this.pendingContext && uploadedImages.length === 0) return;
+        this.pendingQuestion = null;
 
         let finalContent = trimmed;
         if (this.pendingContext && this.pendingContext.languageId !== 'image') {
@@ -988,7 +1021,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     const convId = this.activeConversationId;
     try {
       const messages = await fetchConversationMessages(this.session, convId, 50);
-      if (this.snapshot) {
+      if (messages && this.snapshot) {
         this.snapshot = {
           ...this.snapshot,
           messagesByConversation: {
@@ -1083,11 +1116,20 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
           try {
             const parsed = JSON.parse(String(raw)) as {
               type?: string;
+              conversationId?: string;
+              questionId?: string;
+              question?: string;
+              options?: Array<{ label: string; description?: string }>;
+              allowCustom?: boolean;
               data?: {
                 approvalId?: string;
                 conversationId?: string;
                 toolName?: string;
                 reason?: string;
+                questionId?: string;
+                question?: string;
+                options?: Array<{ label: string; description?: string }>;
+                allowCustom?: boolean;
               };
             };
             if (parsed.type === 'tool:approval_request' && parsed.data?.approvalId) {
@@ -1107,6 +1149,21 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
               const id = String(parsed.data.approvalId);
               this.pendingApprovals = this.pendingApprovals.filter((a) => a.approvalId !== id);
               this.pushState();
+              return;
+            }
+            if (parsed.type === 'tool:question_required') {
+              const qPayload = parsed.data || parsed;
+              const qOptions = Array.isArray(qPayload.options) ? qPayload.options : [];
+              if (qOptions.length > 0) {
+                this.pendingQuestion = {
+                  questionId: typeof qPayload.questionId === 'string' ? qPayload.questionId : undefined,
+                  conversationId: String(qPayload.conversationId || this.activeConversationId || ''),
+                  question: typeof qPayload.question === 'string' ? qPayload.question : '',
+                  options: qOptions,
+                  allowCustom: qPayload.allowCustom !== false
+                };
+                this.pushState();
+              }
               return;
             }
           } catch {
@@ -1273,6 +1330,48 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
 
       const activeRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || rootPath;
       try {
+        if (msg.toolName === 'ide_open_folder') {
+          const rawPath = typeof msg.args?.path === 'string' ? msg.args.path.trim() : '';
+          if (!rawPath) {
+            throw new Error('path is required to open a folder.');
+          }
+          const expandedPath =
+            rawPath === '~'
+              ? os.homedir()
+              : rawPath.startsWith('~/')
+                ? path.join(os.homedir(), rawPath.slice(2))
+                : rawPath;
+          const resolvedPath = path.resolve(expandedPath);
+          if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isDirectory()) {
+            throw new Error(`Folder not found: ${resolvedPath}`);
+          }
+          const forceNewWindow =
+            typeof msg.args?.newWindow === 'boolean'
+              ? msg.args.newWindow
+              : Boolean(activeRoot);
+          ideWs.send(
+            JSON.stringify({
+              type: 'ide:rpc_result',
+              requestId: msg.requestId,
+              ok: true,
+              result: {
+                opened: resolvedPath,
+                newWindow: forceNewWindow,
+                note: forceNewWindow
+                  ? 'Opened folder in a new IDE window.'
+                  : 'Opening folder in the current IDE window (window will reload and reconnect briefly).'
+              }
+            })
+          );
+          setTimeout(() => {
+            void vscode.commands.executeCommand(
+              'vscode.openFolder',
+              vscode.Uri.file(resolvedPath),
+              { forceNewWindow }
+            );
+          }, 150);
+          return;
+        }
         const result = await executeIdeTool(activeRoot, msg.toolName, msg.args || {});
         ideWs.send(
           JSON.stringify({
@@ -1385,6 +1484,12 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       thinking: activeThinking,
       queuedMessages,
       pendingApprovals: this.pendingApprovals,
+      pendingQuestion:
+        this.pendingQuestion &&
+        (!this.pendingQuestion.conversationId ||
+          this.pendingQuestion.conversationId === this.activeConversationId)
+          ? this.pendingQuestion
+          : null,
       runningProcesses: defaultIdeProcessManager.listRunning(),
       pendingImages: this.pendingImages.map((img) => ({
         id: img.id,
@@ -1438,7 +1543,17 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     .app {
       display: flex;
       flex-direction: column;
-      height: 100vh;
+      height: 100%;
+    }
+    :where(button, select, input, textarea):focus-visible {
+      outline: 2px solid var(--vscode-focusBorder, #00a884);
+      outline-offset: 1px;
+    }
+    body.vscode-light {
+      --ea-accent-text: #007a60;
+    }
+    body:not(.vscode-light) {
+      --ea-accent-text: #00a884;
     }
     .header {
       display: flex;
@@ -1455,6 +1570,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       right: 10px;
       top: 42px;
       width: 236px;
+      max-width: calc(100vw - 20px);
       padding: 10px;
       border-radius: 10px;
       border: 1px solid var(--vscode-panel-border);
@@ -1507,7 +1623,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       background: var(--vscode-list-hoverBackground);
     }
     .settings-action-btn.danger {
-      color: #f47067;
+      color: var(--vscode-errorForeground, #f47067);
     }
     .brand-mini {
       width: 18px;
@@ -1796,8 +1912,10 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       border-radius: 10px;
       font-size: 12.5px;
       line-height: 1.5;
+      min-width: 0;
       white-space: pre-wrap;
       word-break: break-word;
+      overflow-wrap: anywhere;
     }
     .msg.user {
       background: rgba(0, 168, 132, 0.14);
@@ -1818,7 +1936,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       color: var(--vscode-descriptionForeground);
     }
     .msg.user .msg-sender {
-      color: #00a884;
+      color: var(--ea-accent-text, #00a884);
     }
     .msg pre {
       margin: 8px 0;
@@ -1826,6 +1944,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       border-radius: 6px;
       background: var(--vscode-textCodeBlock-background);
       border: 1px solid var(--vscode-panel-border);
+      max-width: 100%;
       overflow-x: auto;
       font-family: var(--vscode-editor-font-family);
       font-size: 11.5px;
@@ -1836,10 +1955,14 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       background: var(--vscode-textCodeBlock-background);
       padding: 1px 5px;
       border-radius: 4px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .msg pre code {
       background: transparent;
       padding: 0;
+      overflow-wrap: normal;
+      word-break: normal;
     }
     .iq-card {
       margin-top: 10px;
@@ -1971,7 +2094,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     .running-label {
       font-size: 11px;
       font-weight: 600;
-      color: #22c55e;
+      color: var(--vscode-testing-iconPassed, #22c55e);
       flex-shrink: 0;
     }
     .running-cmd {
@@ -2047,7 +2170,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       color: var(--vscode-foreground);
     }
     .composer-wrap {
-      padding: 10px;
+      padding: 8px 10px 10px;
       position: relative;
       border-top: 1px solid var(--vscode-panel-border);
     }
@@ -2059,51 +2182,70 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     .composer-box {
       display: flex;
       flex-direction: column;
-      border-radius: 10px;
-      border: 1px solid var(--vscode-panel-border);
+      border-radius: 12px;
+      border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
       background: var(--vscode-input-background);
       overflow: visible;
-      transition: border-color 0.12s ease;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
     }
     .composer-box:focus-within {
-      border-color: #00a884;
+      border-color: var(--ea-accent-text, #00a884);
+      box-shadow: 0 0 0 1px var(--ea-accent-text, #00a884);
     }
     textarea {
       width: 100%;
-      min-height: 44px;
+      min-height: 36px;
       max-height: 150px;
       resize: none;
-      padding: 10px 11px 4px;
+      padding: 10px 12px 4px;
       background: transparent;
       color: var(--vscode-input-foreground);
       border: none;
       outline: none;
       font-family: var(--vscode-font-family);
-      font-size: 12.5px;
+      font-size: 13px;
       line-height: 1.45;
+      overflow-y: auto;
+    }
+    .composer-box textarea:focus,
+    .composer-box textarea:focus-visible {
+      outline: none;
+      box-shadow: none;
+    }
+    .composer-box textarea::placeholder {
+      color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+      opacity: 0.85;
     }
     .composer-actions {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 4px 8px 7px;
-      gap: 6px;
+      padding: 6px 8px 8px;
+      gap: 8px;
     }
     .attach-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 5px;
-      padding: 4px 8px;
+      height: 28px;
+      min-width: 28px;
+      padding: 0 8px;
       border: none;
-      border-radius: 6px;
+      border-radius: 7px;
       background: transparent;
       color: var(--vscode-descriptionForeground);
-      font-size: 11.5px;
+      font-size: 12px;
+      line-height: 1;
       cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
     }
     .attach-btn:hover {
       background: var(--vscode-toolbar-hoverBackground);
       color: var(--vscode-foreground);
+    }
+    .attach-btn:active {
+      background: var(--vscode-list-activeSelectionBackground, var(--vscode-toolbar-hoverBackground));
     }
     .composer-left {
       display: flex;
@@ -2117,6 +2259,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       left: 0;
       bottom: 36px;
       width: 248px;
+      max-width: calc(100vw - 20px);
       padding: 6px;
       border-radius: 10px;
       border: 1px solid var(--vscode-panel-border);
@@ -2167,6 +2310,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     .send-circle {
       width: 28px;
       height: 28px;
+      flex-shrink: 0;
       border: none;
       border-radius: 999px;
       background: #00a884;
@@ -2175,9 +2319,21 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      transition: background 0.12s ease;
+      transition: background 0.12s ease, transform 0.1s ease;
     }
     .send-circle:hover { background: #06cf9c; }
+    .send-circle:active { transform: scale(0.95); }
+    .send-circle:disabled { opacity: 0.45; cursor: not-allowed; }
+    @media (prefers-reduced-motion: reduce) {
+      .composer-box,
+      .attach-btn,
+      .send-circle {
+        transition: none;
+      }
+      .send-circle:active {
+        transform: none;
+      }
+    }
     .pending-images-bar {
       display: none;
       flex-wrap: wrap;
@@ -2284,11 +2440,18 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       border-radius: 8px;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
     }
+    @media (prefers-reduced-motion: reduce) {
+      .pairing-logo,
+      .mascot-eye,
+      .thinking-chevron {
+        transition: none !important;
+      }
+    }
   </style>
 </head>
 <body>
   <div class="app">
-    <div id="errorBar" class="error-bar"></div>
+    <div id="errorBar" class="error-bar" role="alert" aria-live="assertive"></div>
 
     <div id="pairingView" class="pairing">
       <div id="pairingMascot" class="pairing-logo" title="Employee Agents">
@@ -2338,14 +2501,14 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       <div class="header">
         <div class="brand-mini">${mascotSvg}</div>
         <select id="convSelect" class="select" aria-label="Conversation"></select>
-        <button id="refreshBtn" class="icon-btn" title="Sync messages">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        <button id="refreshBtn" type="button" class="icon-btn" title="Sync messages" aria-label="Sync messages">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
         </button>
-        <button id="openWebBtn" class="icon-btn" title="Open Web Workspace">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+        <button id="openWebBtn" type="button" class="icon-btn" title="Open Web Workspace" aria-label="Open Web Workspace">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
         </button>
-        <button id="settingsBtn" class="icon-btn" title="Settings" style="position:relative;">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <button id="settingsBtn" type="button" class="icon-btn" title="Settings" aria-label="Settings" style="position:relative;">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span id="settingsUpdateDot" style="display:none; position:absolute; top:2px; right:2px; width:7px; height:7px; border-radius:999px; background:#EF4444; box-shadow:0 0 0 1.5px var(--vscode-sideBar-background);"></span>
         </button>
         <div id="settingsPopover" class="settings-popover">
@@ -2416,7 +2579,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
 
       <div id="contextChip" class="context-chip">
         <span id="contextLabel"></span>
-        <button id="clearContextBtn" class="icon-btn" style="width:20px; height:20px;" title="Remove attachment">
+        <button id="clearContextBtn" type="button" class="icon-btn" style="width:24px; height:24px;" title="Remove attachment" aria-label="Remove attachment">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
@@ -2424,7 +2587,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       <div class="composer-wrap">
         <div class="composer-box">
           <div id="pendingImagesBar" class="pending-images-bar"></div>
-          <textarea id="promptInput" placeholder="Ask your teammate..."></textarea>
+          <textarea id="promptInput" rows="1" placeholder="Ask your teammate..." aria-label="Message input"></textarea>
           <div class="composer-actions">
             <div class="composer-left">
               <div id="modePopover" class="mode-popover">
@@ -2452,22 +2615,22 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
                 <button type="button" class="mode-option" data-mode="full">
                   <div>
                     <div class="mode-option-title">Full access</div>
-                    <div class="mode-option-desc">Bypass all permissions</div>
+                    <div class="mode-option-desc">Auto-runs safe tasks (still asks on money/deletions)</div>
                   </div>
                   <span class="mode-check"></span>
                 </button>
               </div>
               <input id="fileUploadInput" type="file" style="display:none;" />
-              <button id="attachFileBtn" class="attach-btn" title="Upload image or file">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <button id="attachFileBtn" type="button" class="attach-btn" title="Upload image or file" aria-label="Upload image or file">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
               </button>
-              <button id="modeToggleBtn" class="attach-btn" title="Permission mode">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <button id="modeToggleBtn" type="button" class="attach-btn" title="Permission mode" aria-label="Permission mode">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
                 <span id="modeLabel">Ask</span>
               </button>
             </div>
-            <button id="sendBtn" class="send-circle" title="Send (Enter)">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+            <button id="sendBtn" type="button" class="send-circle" title="Send (Enter)" aria-label="Send message">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
             </button>
           </div>
         </div>
@@ -2785,20 +2948,28 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       }
     });
 
-    const SEND_ARROW_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
-    const STOP_SQUARE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>';
+    const SEND_ARROW_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
+    const STOP_SQUARE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>';
+
+    function autoResizePromptInput() {
+      promptInput.style.height = 'auto';
+      const nextHeight = Math.min(Math.max(promptInput.scrollHeight, 36), 150);
+      promptInput.style.height = nextHeight + 'px';
+    }
 
     function updateSendOrStopButton() {
       const hasPendingImages = Boolean(latestState && Array.isArray(latestState.pendingImages) && latestState.pendingImages.length > 0);
       const hasInput = Boolean(promptInput.value.trim()) || Boolean(latestState && latestState.pendingContext) || hasPendingImages;
       const showStop = Boolean(latestState && latestState.isGenerating && !hasInput);
-      sendBtn.classList.toggle('stop-mode', showStop);
-      sendBtn.innerHTML = showStop ? STOP_SQUARE_SVG : SEND_ARROW_SVG;
-      sendBtn.title = showStop
+      const actionLabel = showStop
         ? 'Stop generating'
         : latestState && latestState.isGenerating
           ? 'Queue message (Enter)'
           : 'Send (Enter)';
+      sendBtn.classList.toggle('stop-mode', showStop);
+      sendBtn.innerHTML = showStop ? STOP_SQUARE_SVG : SEND_ARROW_SVG;
+      sendBtn.title = actionLabel;
+      sendBtn.setAttribute('aria-label', actionLabel);
     }
 
     function submitPrompt() {
@@ -2812,12 +2983,16 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
         return;
       }
       promptInput.value = '';
+      autoResizePromptInput();
       updateSendOrStopButton();
       vscode.postMessage({ type: 'sendMessage', text });
     }
 
     sendBtn.addEventListener('click', submitPrompt);
-    promptInput.addEventListener('input', updateSendOrStopButton);
+    promptInput.addEventListener('input', () => {
+      autoResizePromptInput();
+      updateSendOrStopButton();
+    });
     promptInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
@@ -3269,7 +3444,9 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
 
           item.appendChild(body);
 
+          const isLastMessage = m === msgList[msgList.length - 1];
           if (
+            isLastMessage &&
             m.interactiveQuestion &&
             Array.isArray(m.interactiveQuestion.options) &&
             m.interactiveQuestion.options.length > 0
@@ -3460,32 +3637,90 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       }
 
       approvalsBox.innerHTML = '';
-      if (state.pendingApprovals && state.pendingApprovals.length > 0) {
+      const hasApprovals = state.pendingApprovals && state.pendingApprovals.length > 0;
+      const hasPendingQuestion =
+        state.pendingQuestion &&
+        Array.isArray(state.pendingQuestion.options) &&
+        state.pendingQuestion.options.length > 0;
+      if (hasApprovals || hasPendingQuestion) {
         approvalsBox.style.display = 'flex';
-        for (const item of state.pendingApprovals) {
-          const card = document.createElement('div');
-          card.style.cssText = 'padding:6px 8px; border:1px solid var(--vscode-panel-border); border-radius:4px; background:var(--vscode-editor-background); display:flex; flex-direction:column; gap:6px; font-size:12px;';
-          const title = document.createElement('div');
-          title.textContent = 'Approve action: ' + item.toolName + (item.reason ? ' (' + item.reason + ')' : '');
-          const actions = document.createElement('div');
-          actions.className = 'row';
-          const approveBtn = document.createElement('button');
-          approveBtn.className = 'btn';
-          approveBtn.textContent = 'Approve';
-          approveBtn.addEventListener('click', () => {
-            vscode.postMessage({ type: 'resolveApproval', approvalId: item.approvalId, approved: true });
-          });
-          const rejectBtn = document.createElement('button');
-          rejectBtn.className = 'btn btn-secondary';
-          rejectBtn.textContent = 'Reject';
-          rejectBtn.addEventListener('click', () => {
-            vscode.postMessage({ type: 'resolveApproval', approvalId: item.approvalId, approved: false });
-          });
-          actions.appendChild(approveBtn);
-          actions.appendChild(rejectBtn);
-          card.appendChild(title);
-          card.appendChild(actions);
-          approvalsBox.appendChild(card);
+        if (hasApprovals) {
+          for (const item of state.pendingApprovals) {
+            const card = document.createElement('div');
+            card.style.cssText = 'padding:6px 8px; border:1px solid var(--vscode-panel-border); border-radius:4px; background:var(--vscode-editor-background); display:flex; flex-direction:column; gap:6px; font-size:12px;';
+            const title = document.createElement('div');
+            title.textContent = 'Approve action: ' + item.toolName + (item.reason ? ' (' + item.reason + ')' : '');
+            const actions = document.createElement('div');
+            actions.className = 'row';
+            const approveBtn = document.createElement('button');
+            approveBtn.className = 'btn';
+            approveBtn.textContent = 'Approve';
+            approveBtn.addEventListener('click', () => {
+              vscode.postMessage({ type: 'resolveApproval', approvalId: item.approvalId, approved: true });
+            });
+            const rejectBtn = document.createElement('button');
+            rejectBtn.className = 'btn btn-secondary';
+            rejectBtn.textContent = 'Reject';
+            rejectBtn.addEventListener('click', () => {
+              vscode.postMessage({ type: 'resolveApproval', approvalId: item.approvalId, approved: false });
+            });
+            actions.appendChild(approveBtn);
+            actions.appendChild(rejectBtn);
+            card.appendChild(title);
+            card.appendChild(actions);
+            approvalsBox.appendChild(card);
+          }
+        }
+        if (hasPendingQuestion) {
+          const q = state.pendingQuestion;
+          const qCard = document.createElement('div');
+          qCard.className = 'iq-card';
+          if (q.question) {
+            const qTitle = document.createElement('div');
+            qTitle.style.cssText = 'font-size:12px; font-weight:600; margin-bottom:4px;';
+            qTitle.textContent = q.question;
+            qCard.appendChild(qTitle);
+          }
+          for (const opt of q.options) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'iq-opt';
+            const lbl = document.createElement('div');
+            lbl.className = 'iq-opt-label';
+            lbl.textContent = opt.label || '';
+            btn.appendChild(lbl);
+            if (opt.description) {
+              const desc = document.createElement('div');
+              desc.className = 'iq-opt-desc';
+              desc.textContent = opt.description;
+              btn.appendChild(desc);
+            }
+            btn.addEventListener('click', () => {
+              vscode.postMessage({ type: 'sendMessage', text: opt.label || '' });
+            });
+            qCard.appendChild(btn);
+          }
+          if (q.allowCustom !== false) {
+            const customRow = document.createElement('div');
+            customRow.className = 'iq-custom-row';
+            const customInput = document.createElement('input');
+            customInput.type = 'text';
+            customInput.className = 'iq-custom-input';
+            customInput.placeholder = 'Write custom answer...';
+            const customSend = document.createElement('button');
+            customSend.type = 'button';
+            customSend.className = 'btn btn-secondary';
+            customSend.textContent = 'Send';
+            customSend.addEventListener('click', () => {
+              const val = (customInput.value || '').trim();
+              if (!val) return;
+              vscode.postMessage({ type: 'sendMessage', text: val });
+            });
+            customRow.appendChild(customInput);
+            customRow.appendChild(customSend);
+            qCard.appendChild(customRow);
+          }
+          approvalsBox.appendChild(qCard);
         }
       } else {
         approvalsBox.style.display = 'none';
@@ -3609,6 +3844,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       } else if (msg.type === 'clearPastedPath' && typeof msg.text === 'string') {
         if (promptInput.value.trim() === msg.text.trim()) {
           promptInput.value = '';
+          autoResizePromptInput();
           updateSendOrStopButton();
         }
       }
@@ -3678,12 +3914,13 @@ export class EmployeeAgentsQuickActionsProvider implements vscode.WebviewViewPro
       color: var(--vscode-button-secondaryForeground);
     }
     button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground); }
+    button:focus-visible { outline: 2px solid var(--vscode-focusBorder, #00a884); outline-offset: 1px; }
   </style>
 </head>
 <body>
-  <button id="openChat">Open Squad Chat</button>
-  <button id="sendFile" class="secondary">Send Active File to Chat</button>
-  <button id="openWeb" class="secondary">Open Web Workspace</button>
+  <button id="openChat" type="button">Open Squad Chat</button>
+  <button id="sendFile" type="button" class="secondary">Send Active File to Chat</button>
+  <button id="openWeb" type="button" class="secondary">Open Web Workspace</button>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     document.getElementById('openChat').addEventListener('click', () => vscode.postMessage({ type: 'openChat' }));
