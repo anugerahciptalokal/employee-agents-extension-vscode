@@ -13,6 +13,7 @@ import {
   type IdeWorkspaceSnapshot,
   cancelChatGeneration,
   cancelQueuedMessage,
+  classifyWsSyncAction,
   compareSemver,
   computeReconnectDelayMs,
   fetchCloudWorkspaces,
@@ -22,6 +23,7 @@ import {
   formatCodeContextMessage,
   hasExtensionUpdateIndicator,
   isTransientHttpStatus,
+  lookupConversationState,
   normalizeServerUrl,
   pairWithServer,
   pollBrowserAuth,
@@ -130,6 +132,10 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
   private unsubscribeProcesses: (() => void) | null = null;
   private browserAuthPollTimer: ReturnType<typeof setInterval> | null = null;
   private browserAuthPending = false;
+  private syncSeq = 0;
+  private syncInFlight = false;
+  private syncPending = false;
+  private syncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private updateStatus: {
     checking: boolean;
     installing: boolean;
@@ -669,6 +675,10 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       }
 
       case 'selectConversation': {
+        if (this.activeConversationId !== msg.conversationId) {
+          this.pendingContext = null;
+          this.pendingImages = [];
+        }
         this.activeConversationId = msg.conversationId;
         this.activeConversationType = msg.conversationType;
         this.pushState();
@@ -981,11 +991,38 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     }
   }
 
+  private scheduleSyncWorkspace(delayMs = 200): void {
+    if (!this.session || this.disposed) return;
+    if (delayMs <= 0) {
+      if (this.syncDebounceTimer) {
+        clearTimeout(this.syncDebounceTimer);
+        this.syncDebounceTimer = null;
+      }
+      void this.syncWorkspace();
+      return;
+    }
+    if (this.syncDebounceTimer) return;
+    this.syncDebounceTimer = setTimeout(() => {
+      this.syncDebounceTimer = null;
+      void this.syncWorkspace();
+    }, delayMs);
+  }
+
   private async syncWorkspace(): Promise<void> {
     if (!this.session) return;
+    if (this.syncInFlight) {
+      this.syncPending = true;
+      return;
+    }
+    this.syncInFlight = true;
+    const seq = ++this.syncSeq;
+    const session = this.session;
     try {
+      const next = await fetchWorkspaceSnapshot(session);
+      if (seq !== this.syncSeq || this.session !== session) {
+        return;
+      }
       const prevMessages = this.snapshot?.messagesByConversation || {};
-      const next = await fetchWorkspaceSnapshot(this.session);
       next.messagesByConversation = {
         ...prevMessages,
         ...next.messagesByConversation
@@ -1000,27 +1037,42 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
           this.activeConversationType = 'channel';
         }
       }
-      await this.syncActiveConversationMessages();
+      await this.syncActiveConversationMessages(seq);
+      if (seq !== this.syncSeq || this.session !== session) {
+        return;
+      }
       this.postError(null);
       this.pushState();
     } catch (err) {
+      if (seq !== this.syncSeq || this.session !== session) {
+        return;
+      }
       const status = (err as Error & { status?: number }).status;
       if (status === 401 || status === 403) {
         await this.signOut();
         this.postError('Device session expired or revoked. Please pair again.');
       } else if (isTransientHttpStatus(status)) {
         this.postError('Server is restarting — reconnecting automatically...');
-      } else {
+      } else if ((err as Error)?.name !== 'AbortError') {
         this.postError(err instanceof Error ? err.message : 'Failed to sync workspace.');
+      }
+    } finally {
+      this.syncInFlight = false;
+      if (this.syncPending && this.session && !this.disposed) {
+        this.syncPending = false;
+        void this.syncWorkspace();
       }
     }
   }
 
-  private async syncActiveConversationMessages(): Promise<void> {
+  private async syncActiveConversationMessages(expectedSeq?: number): Promise<void> {
     if (!this.session || !this.activeConversationId) return;
     const convId = this.activeConversationId;
     try {
       const messages = await fetchConversationMessages(this.session, convId, 50);
+      if (expectedSeq !== undefined && expectedSeq !== this.syncSeq) {
+        return;
+      }
       if (messages && this.snapshot) {
         this.snapshot = {
           ...this.snapshot,
@@ -1154,10 +1206,11 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
             if (parsed.type === 'tool:question_required') {
               const qPayload = parsed.data || parsed;
               const qOptions = Array.isArray(qPayload.options) ? qPayload.options : [];
-              if (qOptions.length > 0) {
+              const qConvId = typeof qPayload.conversationId === 'string' ? qPayload.conversationId.trim() : '';
+              if (qOptions.length > 0 && qConvId) {
                 this.pendingQuestion = {
                   questionId: typeof qPayload.questionId === 'string' ? qPayload.questionId : undefined,
-                  conversationId: String(qPayload.conversationId || this.activeConversationId || ''),
+                  conversationId: qConvId,
                   question: typeof qPayload.question === 'string' ? qPayload.question : '',
                   options: qOptions,
                   allowCustom: qPayload.allowCustom !== false
@@ -1166,10 +1219,38 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
               }
               return;
             }
+            if (parsed.type === 'turn:done') {
+              const doneConvId = String(parsed.data?.conversationId || parsed.conversationId || '').trim();
+              if (doneConvId && this.snapshot) {
+                const lower = doneConvId.toLowerCase();
+                const nextGen = { ...(this.snapshot.generatingConversations || {}) };
+                delete nextGen[doneConvId];
+                delete nextGen[lower];
+                const nextThinking = { ...(this.snapshot.thinkingByConversation || {}) };
+                delete nextThinking[doneConvId];
+                delete nextThinking[lower];
+                this.snapshot = {
+                  ...this.snapshot,
+                  generatingConversations: nextGen,
+                  thinkingByConversation: nextThinking
+                };
+                this.pushState();
+              }
+              this.scheduleSyncWorkspace(0);
+              return;
+            }
+            const syncAction = classifyWsSyncAction(parsed.type);
+            if (syncAction === 'ignore') {
+              return;
+            }
+            if (syncAction === 'immediate') {
+              this.scheduleSyncWorkspace(50);
+              return;
+            }
           } catch {
-            // Fall through to workspace sync
+            // Fall through to debounced workspace sync
           }
-          void this.syncWorkspace();
+          this.scheduleSyncWorkspace(300);
         });
 
         ws.on('unexpected-response', (_req, res) => {
@@ -1420,6 +1501,11 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.syncDebounceTimer) {
+      clearTimeout(this.syncDebounceTimer);
+      this.syncDebounceTimer = null;
+    }
+    this.syncPending = false;
     if (this.ws) {
       try {
         this.ws.terminate();
@@ -1444,16 +1530,12 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     const messages =
       convId && this.snapshot ? this.snapshot.messagesByConversation[convId] || [] : [];
     const isGenerating = Boolean(
-      convId && this.snapshot?.generatingConversations?.[convId]
+      lookupConversationState(this.snapshot?.generatingConversations, convId)
     );
     const activeThinking =
-      convId && this.snapshot?.thinkingByConversation
-        ? this.snapshot.thinkingByConversation[convId] || null
-        : null;
+      lookupConversationState(this.snapshot?.thinkingByConversation, convId) || null;
     const queuedMessages =
-      convId && this.snapshot?.queuedMessagesByConversation
-        ? this.snapshot.queuedMessagesByConversation[convId] || []
-        : [];
+      lookupConversationState(this.snapshot?.queuedMessagesByConversation, convId) || [];
 
     const needsWorkspaceSelection = shouldPromptWorkspacePicker({
       workspaces: this.cloudWorkspaces,

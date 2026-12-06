@@ -226,14 +226,61 @@ export async function pairWithServer(
   };
 }
 
+const DEFAULT_SYNC_FETCH_TIMEOUT_MS = 10_000;
+
+export type WsSyncAction = 'immediate' | 'debounced' | 'ignore';
+
+/**
+ * Classifies incoming workspace WebSocket event types so high-frequency streaming
+ * tokens never trigger HTTP workspace sync floods, while terminal/mutation events
+ * trigger an immediate authoritative refresh.
+ */
+export function classifyWsSyncAction(eventType?: string): WsSyncAction {
+  if (!eventType) return 'debounced';
+  if (eventType === 'turn:delta' || eventType === 'turn:reasoning') {
+    return 'ignore';
+  }
+  if (eventType === 'turn:done' || eventType === 'workspace:updated') {
+    return 'immediate';
+  }
+  return 'debounced';
+}
+
+export function lookupConversationState<T>(
+  map: Record<string, T> | undefined | null,
+  convId: string | null | undefined
+): T | undefined {
+  if (!map || !convId) return undefined;
+  if (Object.prototype.hasOwnProperty.call(map, convId)) {
+    return map[convId];
+  }
+  const lower = convId.trim().toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(map, lower)) {
+    return map[lower];
+  }
+  return undefined;
+}
+
 export async function fetchWorkspaceSnapshot(
   session: IdeDeviceSession,
   fetchImpl: typeof fetch = fetch
 ): Promise<IdeWorkspaceSnapshot> {
   const cleanUrl = normalizeServerUrl(session.serverUrl);
-  const res = await fetchImpl(`${cleanUrl}/api/workspace`, {
-    headers: { 'X-Device-Id': session.deviceId }
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_SYNC_FETCH_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetchImpl(`${cleanUrl}/api/workspace`, {
+      cache: 'no-store',
+      headers: {
+        'X-Device-Id': session.deviceId,
+        'Cache-Control': 'no-cache'
+      },
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (!res.ok) {
     const msg = await parseErrorMessage(res, `Workspace sync failed (${res.status}).`);
@@ -266,12 +313,24 @@ export async function fetchConversationMessages(
   fetchImpl: typeof fetch = fetch
 ): Promise<IdeMessage[] | null> {
   const cleanUrl = normalizeServerUrl(session.serverUrl);
-  const res = await fetchImpl(
-    `${cleanUrl}/api/conversations/${encodeURIComponent(conversationId)}/messages?limit=${limit}`,
-    {
-      headers: { 'X-Device-Id': session.deviceId }
-    }
-  );
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_SYNC_FETCH_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetchImpl(
+      `${cleanUrl}/api/conversations/${encodeURIComponent(conversationId)}/messages?limit=${limit}`,
+      {
+        cache: 'no-store',
+        headers: {
+          'X-Device-Id': session.deviceId,
+          'Cache-Control': 'no-cache'
+        },
+        signal: controller.signal
+      }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) {
     return null;
   }
