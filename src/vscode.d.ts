@@ -85,8 +85,19 @@ declare module 'vscode' {
     readonly selection: Selection;
   }
 
+  export enum ConfigurationTarget {
+    Global = 1,
+    Workspace = 2,
+    WorkspaceFolder = 3
+  }
+
   export interface WorkspaceConfiguration {
     get<T>(section: string, defaultValue?: T): T;
+    update(
+      section: string,
+      value: unknown,
+      configurationTarget?: ConfigurationTarget | boolean
+    ): Thenable<void>;
   }
 
   export namespace window {
@@ -109,6 +120,9 @@ declare module 'vscode' {
   export namespace workspace {
     export const workspaceFolders: readonly WorkspaceFolder[] | undefined;
     export function onDidChangeWorkspaceFolders(listener: () => void): Disposable;
+    export function onDidChangeConfiguration(
+      listener: (e: { affectsConfiguration(section: string): boolean }) => void
+    ): Disposable;
     export function getConfiguration(section?: string): WorkspaceConfiguration;
     export function asRelativePath(pathOrUri: string | Uri, includeWorkspaceFolder?: boolean): string;
   }

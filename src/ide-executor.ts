@@ -501,7 +501,9 @@ export async function executeIdeTool(
       const command = typeof args.command === 'string' ? args.command.trim() : '';
       if (!command) throw new Error('command is required.');
       const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 30_000;
-      return processManager.runCommand(rootPath, command, { timeoutMs });
+      const cwd =
+        rootPath && rootPath.trim() && fs.existsSync(rootPath) ? rootPath : os.homedir();
+      return processManager.runCommand(cwd, command, { timeoutMs });
     }
 
     case 'ide_find_instruction_file': {
@@ -576,19 +578,19 @@ export async function executeIdeTool(
     }
 
     case 'ide_capture_screenshot': {
-      const fileName = `ide-screenshot-${Date.now()}.png`;
+      const fileName = `ide-screenshot-${Date.now()}.jpg`;
       const tmpPath = path.join(os.tmpdir(), fileName);
       try {
         if (process.platform === 'darwin') {
-          execFileSync('screencapture', ['-x', '-t', 'png', tmpPath], { timeout: 15_000 });
+          execFileSync('screencapture', ['-x', '-t', 'jpg', tmpPath], { timeout: 15_000 });
         } else if (process.platform === 'win32') {
-          const psScript = `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); $bmp.Save('${tmpPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose();`;
+          const psScript = `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); $bmp.Save('${tmpPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Jpeg); $g.Dispose(); $bmp.Dispose();`;
           execFileSync('powershell', ['-NoProfile', '-Command', psScript], { timeout: 15_000 });
         } else {
           try {
-            execFileSync('scrot', [tmpPath], { timeout: 15_000 });
+            execFileSync('scrot', ['-q', '82', tmpPath], { timeout: 15_000 });
           } catch {
-            execFileSync('import', ['-window', 'root', tmpPath], { timeout: 15_000 });
+            execFileSync('import', ['-window', 'root', '-quality', '82', tmpPath], { timeout: 15_000 });
           }
         }
         if (!fs.existsSync(tmpPath)) {
@@ -596,7 +598,7 @@ export async function executeIdeTool(
         }
         const buf = fs.readFileSync(tmpPath);
         return {
-          mimeType: 'image/png',
+          mimeType: 'image/jpeg',
           fileName,
           size: buf.length,
           dataBase64: buf.toString('base64')
@@ -613,4 +615,24 @@ export async function executeIdeTool(
     default:
       throw new Error(`Unsupported IDE tool: ${toolName}`);
   }
+}
+
+export function formatMissingFolderError(resolvedPath: string): string {
+  const parentDir = path.dirname(resolvedPath);
+  try {
+    if (parentDir && parentDir !== resolvedPath && fs.existsSync(parentDir)) {
+      const siblings = fs
+        .readdirSync(parentDir, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+        .map((e) => e.name)
+        .sort()
+        .slice(0, 30);
+      if (siblings.length > 0) {
+        return `Folder not found: ${resolvedPath}. Available folders in ${parentDir}: ${siblings.join(', ')}`;
+      }
+    }
+  } catch {
+    // Ignore parent directory listing errors
+  }
+  return `Folder not found: ${resolvedPath}`;
 }
