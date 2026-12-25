@@ -16,6 +16,15 @@ export interface IdePairPayload {
   pinCode: string;
 }
 
+export interface IdeCredentialsSignInPayload {
+  email: string;
+  password: string;
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  clientType: 'ide-extension';
+}
+
 export interface IdeAgent {
   id: string;
   name: string;
@@ -512,6 +521,40 @@ export async function pairWithServer(
     serverUrl: cleanUrl,
     deviceId: data.deviceId || payload.deviceId,
     deviceToken: data.deviceToken || `tok_${Date.now()}`
+  };
+}
+
+export async function signInWithCredentials(
+  serverUrl: string,
+  payload: IdeCredentialsSignInPayload,
+  fetchImpl: typeof fetch = fetch
+): Promise<IdeDeviceSession> {
+  const cleanUrl = normalizeServerUrl(serverUrl);
+  const res = await fetchImpl(`${cleanUrl}/api/mobile/login-pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (!res.ok) {
+    const msg = await parseErrorMessage(res, `Sign-in failed (${res.status}).`);
+    throw new Error(msg);
+  }
+
+  const data = (await res.json()) as {
+    success?: boolean;
+    error?: string;
+    deviceId?: string;
+    deviceToken?: string;
+  };
+  if (data.success === false || !data.deviceId || !data.deviceToken) {
+    throw new Error(data.error || 'Sign-in failed.');
+  }
+
+  return {
+    serverUrl: cleanUrl,
+    deviceId: data.deviceId,
+    deviceToken: data.deviceToken
   };
 }
 

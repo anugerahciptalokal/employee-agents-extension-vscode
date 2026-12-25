@@ -46,6 +46,7 @@ import {
   shouldPromptWorkspacePicker,
   shouldResetSessionForServerUrl,
   shouldTriggerAutoInstallUpdate,
+  signInWithCredentials,
   startBrowserAuth,
   switchCloudWorkspace,
   toIdeWsUrl,
@@ -90,6 +91,7 @@ interface PendingContext {
 type WebviewInboundMessage =
   | { type: 'ready' }
   | { type: 'pair'; pinCode: string }
+  | { type: 'signIn'; email: string; password: string }
   | { type: 'startBrowserLogin' }
   | { type: 'cancelBrowserLogin' }
   | { type: 'updateServerUrl'; url: string }
@@ -888,6 +890,53 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       case 'openUrl': {
         if (typeof msg.url === 'string' && msg.url.trim()) {
           await vscode.env.openExternal(vscode.Uri.parse(msg.url.trim()));
+        }
+        return;
+      }
+
+      case 'signIn': {
+        const email = (msg.email || '').trim();
+        const password = msg.password || '';
+        if (!email || !email.includes('@')) {
+          this.postError('Enter a valid email address.');
+          return;
+        }
+        if (!password) {
+          this.postError('Enter your account password.');
+          return;
+        }
+        const serverUrl = this.getConfiguredServerUrl();
+        const deviceId = `ide_${crypto.randomBytes(8).toString('hex')}`;
+        const ideName = vscode.env.appName || 'IDE';
+        const deviceName = `${ideName} (${os.hostname()})`;
+
+        this.postBusy(true);
+        try {
+          const signedIn = await signInWithCredentials(serverUrl, {
+            email,
+            password,
+            deviceId,
+            deviceName,
+            platform: 'vscode',
+            clientType: 'ide-extension'
+          });
+          this.workspaceConfirmed = false;
+          await this.persistSession(signedIn);
+          await this.context.globalState.update(
+            `ea.workspaceConfirmed.${signedIn.deviceId}`,
+            false
+          );
+          await this.loadCloudWorkspaces();
+          if (this.cloudWorkspaces.length === 0) {
+            await this.syncWorkspace();
+            this.startLiveSync();
+          }
+          this.postError(null);
+        } catch (err) {
+          this.postError(err instanceof Error ? err.message : 'Sign-in failed.');
+        } finally {
+          this.postBusy(false);
+          this.pushState();
         }
         return;
       }
@@ -4867,18 +4916,19 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
         </svg>
       </div>
       <h2>Employee Agents</h2>
-      <p>Sign in with your browser in one click, or enter a 6-character Pairing PIN Code from <strong>Settings &gt; Linked Devices</strong>.</p>
+      <p>Sign in with your browser in one click, or enter your Employee Agents account email and password.</p>
       <div class="pairing-card">
         <button id="browserLoginBtn" class="btn">Sign in with Browser</button>
         <div id="browserLoginHint" style="display:none; font-size:11.5px; color:var(--ea-accent-text); text-align:center;">Waiting for approval in browser...</div>
         <button id="cancelBrowserLoginBtn" type="button" class="btn btn-secondary" style="display:none; padding:6px 10px; font-size:11.5px;">Cancel</button>
         <div style="display:flex; align-items:center; gap:8px; margin:2px 0; color:var(--vscode-descriptionForeground); font-size:11px;">
           <span style="flex:1; height:1px; background:var(--vscode-panel-border);"></span>
-          <span>or pairing code</span>
+          <span>or sign in with email</span>
           <span style="flex:1; height:1px; background:var(--vscode-panel-border);"></span>
         </div>
-        <input id="pinInput" class="input" type="text" placeholder="PAIRING CODE" maxlength="16" />
-        <button id="pairBtn" class="btn btn-secondary">Connect with Code</button>
+        <input id="emailInput" class="input" type="email" placeholder="you@example.com" autocomplete="email" style="text-transform:none; letter-spacing:normal; text-align:left;" />
+        <input id="passwordInput" class="input" type="password" placeholder="Password" autocomplete="current-password" style="text-transform:none; letter-spacing:normal; text-align:left;" />
+        <button id="signInBtn" class="btn btn-secondary">Sign In</button>
         <div style="display:flex; align-items:center; gap:8px; margin:2px 0; color:var(--vscode-descriptionForeground); font-size:11px;">
           <span style="flex:1; height:1px; background:var(--vscode-panel-border);"></span>
           <span>or offline / BYOK</span>
@@ -5152,8 +5202,9 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     const pairingCheckUpdateBtn = document.getElementById('pairingCheckUpdateBtn');
     const pairingInstallUpdateBtn = document.getElementById('pairingInstallUpdateBtn');
     const pairingReloadBtn = document.getElementById('pairingReloadBtn');
-    const pinInput = document.getElementById('pinInput');
-    const pairBtn = document.getElementById('pairBtn');
+    const emailInput = document.getElementById('emailInput');
+    const passwordInput = document.getElementById('passwordInput');
+    const signInBtn = document.getElementById('signInBtn');
     const browserLoginBtn = document.getElementById('browserLoginBtn');
     const browserLoginHint = document.getElementById('browserLoginHint');
     const cancelBrowserLoginBtn = document.getElementById('cancelBrowserLoginBtn');
@@ -5333,7 +5384,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
       }
     }
 
-    bindInteractiveMascot(pairingMascot, pairingEyesGroup, pinInput);
+    bindInteractiveMascot(pairingMascot, pairingEyesGroup, emailInput);
 
     let latestState = null;
     let thinkingCollapsed = false;
@@ -5467,9 +5518,15 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
     const pendingImagePreviewElements = new Map();
     const loadedImageDataUrls = new Map();
 
-    pairBtn.addEventListener('click', () => {
-      vscode.postMessage({ type: 'pair', pinCode: pinInput.value });
-    });
+    if (signInBtn) {
+      signInBtn.addEventListener('click', () => {
+        vscode.postMessage({
+          type: 'signIn',
+          email: emailInput ? emailInput.value : '',
+          password: passwordInput ? passwordInput.value : ''
+        });
+      });
+    }
     if (browserLoginBtn) {
       browserLoginBtn.addEventListener('click', () => {
         vscode.postMessage({ type: 'startBrowserLogin' });
@@ -5534,11 +5591,17 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
         vscode.postMessage({ type: 'reloadWindow' });
       });
     }
-    pinInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        vscode.postMessage({ type: 'pair', pinCode: pinInput.value });
-      }
-    });
+    if (passwordInput) {
+      passwordInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          vscode.postMessage({
+            type: 'signIn',
+            email: emailInput ? emailInput.value : '',
+            password: passwordInput.value
+          });
+        }
+      });
+    }
     openWebBtn.addEventListener('click', () => vscode.postMessage({ type: 'openWeb' }));
     function showSettingsTab(tab) {
       if (settingsMenuView) settingsMenuView.style.display = tab === 'menu' ? 'flex' : 'none';
@@ -7830,7 +7893,7 @@ export class EmployeeAgentsSidebarProvider implements vscode.WebviewViewProvider
           showErrorBar(null);
         }
       } else if (msg.type === 'busy') {
-        pairBtn.disabled = Boolean(msg.busy);
+        if (signInBtn) signInBtn.disabled = Boolean(msg.busy);
       } else if (msg.type === 'clearPastedPath' && typeof msg.text === 'string') {
         if (promptInput.value.trim() === msg.text.trim()) {
           promptInput.value = '';
